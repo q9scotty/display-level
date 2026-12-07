@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Display Level
+Comment=Fine-tune monitor alignment live across a seam
+Exec=/bin/sh -c "exec ~/.local/bin/display-level"
+Icon=preferences-desktop-display
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=monitor;align;screen;nudge;position;

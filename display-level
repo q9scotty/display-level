@@ -1,0 +1,289 @@
+#!/usr/bin/python3
+"""Fine-tune display positions in a running GNOME session."""
+import sys
+from dataclasses import dataclass, replace
+
+import gi
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+SERVICE = "org.gnome.Mutter.DisplayConfig"
+SIGNATURE = "(uua(iiduba(ssa{sv}))a{sv})"
+VERIFY, PERSISTENT = 0, 2
+
+
+@dataclass(frozen=True)
+class Screen:
+    x: int
+    y: int
+    scale: float
+    rotation: int
+    primary: bool
+    outputs: tuple
+
+    def payload(self):
+        physical = []
+        for spec, mode, underscan in self.outputs:
+            props = {}
+            if underscan:
+                props["enable_underscanning"] = GLib.Variant("b", True)
+            physical.append((spec[0], mode, props))
+        return self.x, self.y, self.scale, self.rotation, self.primary, physical
+
+
+def moved(layout, index, dx, dy):
+    screens = list(layout)
+    old = screens[index]
+    screens[index] = replace(old, x=old.x + dx, y=old.y + dy)
+    # Mutter requires the bounding box to start at (0,0). Translating all
+    # screens equally preserves every seam except the one(s) being adjusted.
+    left = min(s.x for s in screens)
+    top = min(s.y for s in screens)
+    return tuple(replace(s, x=s.x-left, y=s.y-top) for s in screens)
+
+
+class ExternalChange(RuntimeError):
+    pass
+
+
+class Session:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        _, self.original, self.mode = self.read()
+        if len(self.original) < 2:
+            raise ValueError("Extend the desktop across at least two displays in GNOME Settings first.")
+
+    def call(self, name, args=None):
+        return self.bus.call_sync(SERVICE, "/org/gnome/Mutter/DisplayConfig",
+                                  SERVICE, name, args, None, Gio.DBusCallFlags.NONE,
+                                  4000, None).unpack()
+
+    def read(self):
+        serial, monitors, logical, props = self.call("GetCurrentState")
+        outputs = {}
+        for spec, modes, info in monitors:
+            for mode in modes:
+                if mode[-1].get("is-current"):
+                    outputs[spec] = (spec, mode[0], info.get("is-underscanning", False))
+        layout = [Screen(x, y, scale, rotation, primary,
+                         tuple(sorted(outputs[s] for s in specs)))
+                  for x, y, scale, rotation, primary, specs, _ in logical]
+        layout.sort(key=lambda s: s.outputs)  # stable even when positions change
+        return serial, tuple(layout), (props["layout-mode"], props.get("supports-changing-layout-mode", False))
+
+    def apply(self, target, method):
+        serial, live, mode = self.read()
+        if live != self.original or mode != self.mode:
+            raise ExternalChange("The displays changed elsewhere. Close and reopen Display Level to use the new layout.")
+        props = {"layout-mode": GLib.Variant("u", mode[0])} if mode[1] else {}
+        self.call("ApplyMonitorsConfig", GLib.Variant(SIGNATURE, (
+            serial, method, [s.payload() for s in target], props)))
+
+
+def draw_grid(widget, cr, view, anchor):
+    """Slice one virtual calibration chart at this output's proposed origin."""
+    w, h = widget.get_allocated_width(), widget.get_allocated_height()
+    ox, oy = anchor[0] - view.x, anchor[1] - view.y
+    cr.set_source_rgb(.055, .075, .09)
+    cr.paint()
+    cr.set_source_rgb(.22, .29, .33)
+    for x in range(ox % 128, w, 128):
+        cr.rectangle(x, 0, 1, h)
+    for y in range(oy % 128, h, 128):
+        cr.rectangle(0, y, w, 1)
+    cr.fill()
+    for origin, side, vertical in ((ox, w, True), (oy, h, False)):
+        for pos in range(origin % 512, side, 512):
+            for offset, color in [(-8,(.55,.65,.7)), (0,(1,.80,.14)), (8,(.55,.65,.7))]:
+                cr.set_source_rgb(*color)
+                if vertical:
+                    cr.rectangle(pos+offset, 0, 1, h)
+                else:
+                    cr.rectangle(0, pos+offset, w, 1)
+                cr.fill()
+    return False
+
+
+class Level(Gtk.Window):
+    def __init__(self, session):
+        super().__init__(title="Display Level")
+        self.session = session
+        self.chart = session.original  # raw origins: only the selected ruler moves
+        self.target = session.original  # normalized to Mutter's (0,0) requirement
+        self.stale = False
+        self.panels = {}
+        self.grids = []
+        display = self.get_display()
+        monitors = {}
+        for n in range(display.get_n_monitors()):
+            geom = display.get_monitor(n).get_geometry()
+            monitors[(geom.x, geom.y)] = (n, geom)
+        primary = next(i for i,s in enumerate(self.chart) if s.primary)
+        if any((s.x, s.y) not in monitors for s in self.chart):
+            raise ValueError("The desktop and GNOME disagree on the screen coordinates. Reopen after the displays settle.")
+        p = self.chart[primary]
+        geom = monitors[(p.x, p.y)][1]
+        anchor = (p.x + geom.width//2, p.y + geom.height//2)
+        for i, s in enumerate(self.chart):
+            n, geom = monitors[(s.x, s.y)]
+            win = self if i == primary else Gtk.Window(title="Display Level · ruler")
+            self.panels[i] = win
+            win.set_decorated(False)
+            win.fullscreen_on_monitor(self.get_screen(), n)
+            overlay = Gtk.Overlay()
+            win.add(overlay)
+            grid = Gtk.DrawingArea()
+            self.grids.append(grid)
+            grid.connect("draw", lambda w, cr, index=i: draw_grid(w, cr, self.chart[index], anchor))
+            grid.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            grid.connect("button-press-event", lambda w, ev, index=i: self.selector.set_active_id(str(index)))
+            overlay.add(grid)
+            win.connect("key-press-event", self.key)
+            if i == primary:
+                controls_layer = overlay
+            else:
+                win.connect("delete-event", lambda *_: self.destroy() or True)
+        self.connect("destroy", lambda *_: [w.destroy() for w in self.panels.values() if w is not self])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        box.set_border_width(16)
+        card = Gtk.EventBox()
+        card.get_style_context().add_class("background")
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(32)
+        card.add(box)
+        controls_layer.add_overlay(card)
+        box.pack_start(Gtk.Label(label="Choose a display. Line up the gold stripes across the seam."), False, False, 0)
+        row = Gtk.Box(spacing=4)
+        box.pack_start(row, False, False, 0)
+        self.selector = Gtk.ComboBoxText()
+        order = sorted(range(len(self.chart)), key=lambda i: (self.chart[i].x, self.chart[i].y))
+        horizontal = len({s.x for s in self.chart}) == len(order)
+        for n, i in enumerate(order):
+            s = self.chart[i]
+            side = str(n + 1)
+            if horizontal:
+                side = "Left" if n == 0 else "Right" if n == len(order)-1 else "Center" if len(order) == 3 else side
+            connectors = "+".join(spec[0] for spec, _, _ in s.outputs)
+            self.selector.append(str(i), f"{side} · {connectors}" + (" (primary)" if s.primary else ""))
+        self.selector.set_active(0)
+        row.pack_start(self.selector, True, True, 0)
+        for label, dx, dy, tip in [("←",-1,0,"left"), ("→",1,0,"right"), ("↑",0,-1,"up"), ("↓",0,1,"down")]:
+            btn = Gtk.Button(label=label)
+            btn.set_tooltip_text(f"Move the selected ruler {tip} by 1 pixel")
+            btn.connect("clicked", lambda _, x=dx, y=dy: self.nudge(x, y))
+            row.pack_start(btn, False, False, 0)
+        box.pack_start(Gtk.Label(label="Arrow keys: 1 px   ·   Shift + arrow: 10 px   ·   Hold to repeat"), False, False, 0)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        self.status.set_max_width_chars(70)
+        box.pack_start(self.status, False, False, 0)
+        actions = Gtk.Box(spacing=6)
+        box.pack_end(actions, False, False, 0)
+        self.save_btn = Gtk.Button(label="Save Layout")
+        self.save_btn.connect("clicked", self.save)
+        self.reset_btn = Gtk.Button(label="Revert Preview")
+        self.reset_btn.connect("clicked", self.reset)
+        actions.pack_end(self.save_btn, False, False, 0)
+        actions.pack_end(self.reset_btn, False, False, 0)
+        cancel = Gtk.Button(label="Cancel (Esc)")
+        cancel.connect("clicked", lambda *_: self.destroy())
+        actions.pack_start(cancel, False, False, 0)
+        self.selector.connect("changed", lambda *_: self.update())
+        self.update()
+
+    def show_panels(self):
+        for win in self.panels.values():
+            if win is not self:
+                win.show_all()
+        self.show_all()
+        self.present()
+
+    def update(self, msg=None):
+        i = int(self.selector.get_active_id())
+        base, now = self.session.original[i], self.chart[i]
+        dirty = self.target != self.session.original and not self.stale
+        self.save_btn.set_sensitive(dirty)
+        self.reset_btn.set_sensitive(dirty)
+        self.status.set_text(msg or f"Ruler offset: X {base.x-now.x:+d}   Y {base.y-now.y:+d} px   ·   Desktop changes only on Save")
+        for grid in self.grids:
+            grid.queue_draw()
+
+    def run_action(self, action):
+        try:
+            action()
+        except (GLib.Error, RuntimeError) as e:
+            if isinstance(e, ExternalChange):
+                self.stale = True
+            if isinstance(e, GLib.Error):
+                Gio.DBusError.strip_remote_error(e)
+            self.update(str(e) if not isinstance(e, GLib.Error) else e.message)
+            return False
+        self.update()
+        return True
+
+    def nudge(self, dx, dy):
+        if not self.stale:
+            i = int(self.selector.get_active_id())
+            target = moved(self.target, i, -dx, -dy)
+            def preview():
+                self.session.apply(target, VERIFY)
+                self.target = target
+                self.chart = tuple(replace(s, x=s.x-dx, y=s.y-dy) if j == i else s
+                                   for j,s in enumerate(self.chart))
+            self.run_action(preview)
+
+    def key(self, _, event):
+        if event.keyval == Gdk.KEY_Escape and not self.selector.get_property("popup-shown"):
+            self.destroy()
+            return True
+        arrows = {Gdk.KEY_Left:(-1,0), Gdk.KEY_Right:(1,0), Gdk.KEY_Up:(0,-1), Gdk.KEY_Down:(0,1)}
+        if event.keyval not in arrows or self.selector.get_property("popup-shown"):
+            return False
+        mods = event.state & Gtk.accelerator_get_default_mod_mask()
+        if mods not in (0, Gdk.ModifierType.SHIFT_MASK):
+            return False
+        x, y = arrows[event.keyval]
+        step = 10 if mods else 1
+        self.nudge(x*step, y*step)
+        return True
+
+    def reset(self, *_):
+        self.chart = self.target = self.session.original
+        self.update()
+
+    def save(self, *_):
+        if self.run_action(lambda: self.session.apply(self.target, PERSISTENT)):
+            self.destroy()  # GNOME Shell now owns the Keep Changes dialog.
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        session = Session()
+        for i, s in enumerate(session.original):
+            session.apply(moved(session.original, i, 0, 1), VERIFY)
+            print(s.outputs[0][0][0], (s.x, s.y), "1-pixel vertical preview validated")
+        return
+    app = Gtk.Application(application_id="org.local.DisplayLevel")
+    def activate(application):
+        if application.get_active_window():
+            application.get_active_window().present()
+            return
+        try:
+            win = Level(Session())
+        except (GLib.Error, ValueError) as exc:
+            dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                       buttons=Gtk.ButtonsType.CLOSE, text="Display Level could not start")
+            dialog.format_secondary_text(str(exc))
+            dialog.run()
+            dialog.destroy()
+            return
+        application.add_window(win)
+        win.show_panels()
+    app.connect("activate", activate)
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

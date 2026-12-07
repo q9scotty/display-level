@@ -1,0 +1,4 @@
+/.ai/
+/AGENTS.md
+__pycache__/
+*.pyc
